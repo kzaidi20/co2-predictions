@@ -1,0 +1,330 @@
+---
+title: "Predicting CO2 Emissions Per Capita Using Machine Learning"
+author: "Khadija Zaidi"
+date: "6/10/2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+.libPaths(.libPaths())
+
+if(!require(rmarkdown)) install.packages("rmarkdown", repos = "http://cran.us.r-project.org")
+if(!require(tinytex))   install.packages("tinytex",   repos = "http://cran.us.r-project.org")
+
+# Install TinyTeX if no LaTeX distribution is found
+if(!tinytex::is_tinytex() && Sys.which("pdflatex") == "") {
+  message("No LaTeX found. Installing TinyTeX (one-time, ~200 MB)...")
+  tinytex::install_tinytex()
+}
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  fig.align = "center",
+  fig.height = 4,
+  fig.width = 6,
+  message = FALSE,
+  warning = FALSE,
+  cache = TRUE
+)
+```
+
+# Introduction
+
+Climate change is one of the defining challenges of our era. CO2 emissions are
+a primary driver, yet they vary enormously across countries depending on
+economic development, energy mix, and trade patterns. 
+
+In this project, I use the **Our World in Data CO dataset** to build and compare machine
+learning models that predict CO2 emissions per capita from economic, energy and trade indicators. 
+The motivation behind this work is my current research on the intersection of trade and climate change. 
+I was particularly motivated to apply my machine learning capabilities to be able to predict, 
+and eventually forecast C02, emissions, based on a few key indicators.
+
+As a machine learning exercise, the goal is to minimize the root mean squared error (RMSE) 
+between predicted and actual log(CO2 per capita) on a held-out test set. The models I test are the following:
+
+1. **Baseline** — mean prediction (benchmark)
+2. **Linear Regression** 
+3. **Ridge/Lasso** 
+4. **Random Forest**
+
+---
+
+# Data
+
+The dataset I used  is openly available on GitHub:
+`https://github.com/owid/co2-data`
+
+
+## Download
+
+```{r load-data}
+library(tidyverse)
+library(caret)
+library(randomForest)
+library(xgboost)
+library(glmnet)
+library(knitr)
+
+url <- "https://raw.githubusercontent.com/owid/co2-data/master/owid-co2-data.csv"
+raw <- read_csv(url)
+
+cat("Rows:", nrow(raw), "| Columns:", ncol(raw))
+```
+
+## Cleaning and Feature Selection
+
+```{r clean-data}
+core_cols <- c(
+  "country", "year",
+  "co2_per_capita", # TARGET
+  "gdp", "population",
+  "energy_per_capita",      
+  "coal_co2_per_capita",
+  "oil_co2_per_capita",
+  "gas_co2_per_capita",
+  "cement_co2_per_capita",
+  "share_global_co2",
+  "trade_co2"
+)
+
+co2_data <- raw %>%
+  select(core_cols) %>%
+  filter(year >= 1990 & year <= 2022) %>%
+  filter(!str_detect(country, "World|Asia|Europe|Africa|America|income|OECD|Annex")) %>%
+  filter(!is.na(co2_per_capita)) %>%
+  mutate(gdp_per_capita = gdp / population) %>%
+  drop_na(gdp_per_capita, energy_per_capita, coal_co2_per_capita)
+
+cat("Countries:", n_distinct(co2_data$country),
+    "| Year range:", paste(range(co2_data$year), collapse = "-"),
+    "| Rows:", nrow(co2_data))
+```
+
+---
+
+# Exploratory Data Analysis
+
+## Distribution of CO2 per Capita
+
+```{r eda-distribution}
+co2_data %>%
+  ggplot(aes(x = co2_per_capita)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  scale_x_log10() +
+  labs(title = "Distribution of CO2 Emissions Per Capita (log scale)",
+       x = "CO2 per capita (log)", y = "Count") +
+  theme_minimal()
+```
+
+The distribution is right-skewed, which motivates a log transformation of the
+target variable.
+
+## CO2 vs GDP (2022)
+
+```{r eda-gdp}
+co2_data %>%
+  filter(year == 2022) %>%
+  ggplot(aes(x = gdp_per_capita, y = co2_per_capita, size = population)) +
+  geom_point(alpha = 0.4, color = "steelblue") +
+  scale_x_log10() + scale_y_log10() +
+  labs(title = "CO2 per Capita vs GDP per Capita (2022)",
+       x = "GDP per capita (log)", y = "CO2 per capita (log)") +
+  theme_minimal()
+```
+
+A clear positive relationship exists between GDP and CO2 emissions per capita,
+though with substantial variation. This suggests that other features may 
+add predictive power. 
+
+## Top Emitters Over Time
+
+```{r eda-trends}
+top_countries <- co2_data %>%
+  filter(year == 2022) %>%
+  slice_max(co2_per_capita, n = 10) %>%
+  pull(country)
+
+co2_data %>%
+  filter(country %in% top_countries) %>%
+  ggplot(aes(x = year, y = co2_per_capita, color = country)) +
+  geom_line(linewidth = 0.8) +
+  labs(title = "CO2 per Capita Over Time - Top 10 Emitters",
+       x = "Year", y = "CO2 per capita (tonnes)") +
+  theme_minimal()
+```
+
+---
+
+# Methods
+
+## Feature Engineering
+
+```{r features}
+co2_model <- co2_data %>%
+  mutate(
+    log_gdp_per_capita    = log(gdp_per_capita + 1),
+    log_energy_per_capita = log(energy_per_capita + 1),
+    log_population        = log(population + 1),
+    log_co2_per_capita    = log(co2_per_capita + 1)
+  ) %>%
+  mutate(across(where(is.numeric),
+                ~ ifelse(is.na(.), median(., na.rm = TRUE), .))) %>%
+  select(-country, -co2_per_capita)
+```
+
+I am applying log transformations to GDP, energy, population, and the target to
+address skewness and approximate linearity. Missing values are imputed with
+column medians.
+
+## Train / Test Split
+
+```{r split}
+set.seed(42)
+train_index <- createDataPartition(co2_model$log_co2_per_capita,
+                                   p = 0.8, list = FALSE)
+train_set <- co2_model[ train_index, ]
+test_set  <- co2_model[-train_index, ]
+
+cat("Train:", nrow(train_set), "| Test:", nrow(test_set))
+```
+
+I am creating a training set using 80% of the total dataset. 
+The test set is used when generating predictions for each model.
+
+## RMSE Function
+
+```{r rmse-fn}
+RMSE <- function(actual, predicted) {
+  sqrt(mean((actual - predicted)^2, na.rm = TRUE))
+}
+
+results <- tibble(Model = character(), RMSE = numeric())
+```
+
+I am creating an RMSE function as the main metric to test each algorithm. 
+
+---
+
+# Models
+
+## Baseline: Predict the Mean
+
+```{r baseline}
+mean_pred     <- mean(train_set$log_co2_per_capita)
+baseline_rmse <- RMSE(test_set$log_co2_per_capita, mean_pred)
+results <- results %>% add_row(Model = "Baseline (Mean)",
+                                RMSE  = round(baseline_rmse, 5))
+cat("Baseline RMSE:", sprintf("%.5f", baseline_rmse))
+```
+
+## Linear Regression
+
+```{r linear}
+lm_fit  <- train(log_co2_per_capita ~ ., data = train_set, method = "lm")
+lm_pred <- predict(lm_fit, test_set)
+lm_rmse <- RMSE(test_set$log_co2_per_capita, lm_pred)
+results <- results %>% add_row(Model = "Linear Regression",
+                                RMSE  = round(lm_rmse, 5))
+cat("Linear Regression RMSE:", sprintf("%.5f", lm_rmse))
+```
+
+## Ridge and Lasso Regression
+
+```{r ridge-lasso}
+x_train <- model.matrix(log_co2_per_capita ~ ., train_set)[, -1]
+y_train <- train_set$log_co2_per_capita
+x_test  <- model.matrix(log_co2_per_capita ~ ., test_set)[, -1]
+y_test  <- test_set$log_co2_per_capita
+
+# Ridge
+ridge_cv   <- cv.glmnet(x_train, y_train, alpha = 0)
+ridge_pred <- predict(ridge_cv, s = "lambda.min", newx = x_test)
+ridge_rmse <- RMSE(y_test, ridge_pred)
+results <- results %>% add_row(Model = "Ridge Regression",
+                                RMSE  = round(ridge_rmse, 5))
+
+# Lasso
+lasso_cv   <- cv.glmnet(x_train, y_train, alpha = 1)
+lasso_pred <- predict(lasso_cv, s = "lambda.min", newx = x_test)
+lasso_rmse <- RMSE(y_test, lasso_pred)
+results <- results %>% add_row(Model = "Lasso Regression",
+                                RMSE  = round(lasso_rmse, 5))
+
+cat("Ridge RMSE:", sprintf("%.5f", ridge_rmse),
+    "| Lasso RMSE:", sprintf("%.5f", lasso_rmse))
+```
+
+## Random Forest
+
+```{r random-forest}
+set.seed(42)
+rf_fit  <- randomForest(log_co2_per_capita ~ ., data = train_set,
+                        ntree = 200, importance = TRUE)
+rf_pred <- predict(rf_fit, test_set)
+rf_rmse <- RMSE(test_set$log_co2_per_capita, rf_pred)
+results <- results %>% add_row(Model = "Random Forest",
+                                RMSE  = round(rf_rmse, 5))
+cat("Random Forest RMSE:", sprintf("%.5f", rf_rmse))
+```
+
+---
+
+# Results
+
+## Model Comparison
+
+```{r results-table}
+results <- results %>% arrange(RMSE)
+kable(results, digits = 5, caption = "Model RMSE Comparison")
+```
+
+## Residual Analysis
+
+```{r residuals}
+tibble(
+  actual    = y_test,
+  predicted = rf_pred,
+  residual  = y_test - rf_pred
+) %>%
+  ggplot(aes(x = predicted, y = residual)) +
+  geom_point(alpha = 0.3, color = "steelblue") +
+  geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+  labs(title = "Residuals vs Fitted Values (Random Forest)",
+       x = "Predicted log(CO2 per capita)", y = "Residual") +
+  theme_minimal()
+```
+
+---
+
+# Conclusion
+
+After running the models, it appears that Random Forest achieved the lowest RMSE
+among models tested. The residual analysis also reveals that residuals are mostly clustered
+around 0, meaning that the model predicted CO2 per capita with a high level of accuracy.
+
+This can be explained by the fact that Random Forest is a non-parametric ensemble method
+that can capture complex non-linear relationships between features that a
+single linear model cannot. Indeed, we saw that relationship between GDP per capita 
+and CO2 emissions is not straight — at low income levels emissions rise sharply with wealth, 
+but at very high income levels this relationship flattens or even reverses as economies shift 
+toward services and cleaner energy. Random Forest handles this curvature naturally.
+
+The main limitation of this model is that it treats each country-year as an independent observation, 
+ignoring the panel structure of the data. What this means is it does not explicitly account for 
+country fixed effects or time trends, which could bias predictions. 
+Secondly, the model also lacks important structural drivers of emissions. For example, renewable 
+energy share would capture how aggressively a country has transitioned its energy mix, governance
+indices such as the World Governance Indicators or Environmental Performance Index would reflect 
+policy effectiveness and institutional capacity to enforce emissions reductions and trade openness 
+would allow the model to account for consumption-based versus production-based emissions, since 
+heavily import-reliant economies effectively offshore a portion of their carbon footprint. 
+
+Future work could incorporate these variables, apply a panel data regression framework with 
+country fixed effects, or experiment with time-series cross-validation to better respect 
+the temporal ordering of observations and avoid data leakage across years.
+
